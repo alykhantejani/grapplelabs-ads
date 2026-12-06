@@ -1,0 +1,22 @@
+# Copy to config.yaml. Secrets go in .env, not here.
+
+timezone: Europe/London
+
+weekly:
+  weekday: 0            # 0 = Monday
+  time: "08:00"         # the weekly review, sent to every allowed chat
+
+# Hard limits on what can be proposed (and so approved). Raise them here if you need to.
+limits:
+  max_daily_budget_gbp: 15
+  max_cpc_gbp: 3
+  max_proposals: 12     # per weekly review or /ask answer
+
+# Which campaigns count as Adults or Kids in the reports (matched on the campaign name).
+# Without this, names containing kid/junior/child/teen/youth are Kids and the rest Adults.
+campaign_groups: {}
+#  Adults: ["Adults", "BJJ Orpington"]
+#  Kids: ["Kids"]
+
+claude:
+  model: ""             # blank = Claude Code's default for the plan

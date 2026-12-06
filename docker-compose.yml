@@ -1,0 +1,25 @@
+services:
+  grapplelabs-ads:
+    build: .
+    image: grapplelabs-ads:latest
+    container_name: grapplelabs-ads
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - TZ=Europe/London
+      - CLAUDE_SANDBOX_URL=http://claude-sandbox:8080/draft
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - ./data:/app/data
+    # "sandbox" reaches the Claude container run by grapplelabs-ops (start that stack first)
+    networks: [default, sandbox]
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "3"
+
+networks:
+  sandbox:
+    external: true
+    name: grapplelabs-sandbox

@@ -1,0 +1,190 @@
+from datetime import date
+
+import pytest
+
+from grapplelabs_ads import account, ads, changes, claude, config, leads, reports
+from grapplelabs_ads.bot import chunks
+from grapplelabs_ads.fmt import plain
+
+CFG = config.Config(raw={"limits": {"max_daily_budget_gbp": 15, "max_cpc_gbp": 3}})
+TODAY = date(2026, 12, 7)   # a Monday
+
+CAMPAIGN = {"campaign": {"id": "11", "name": "Adults BJJ", "status": "ENABLED", "advertising_channel_type": "SEARCH",
+                         "bidding_strategy_type": "TARGET_SPEND", "target_spend": {"cpc_bid_ceiling_micros": "1500000"},
+                         "geo_target_type_setting": {"positive_geo_target_type": "PRESENCE_OR_INTEREST"}},
+            "campaign_budget": {"id": "555", "amount_micros": "8000000"}}
+
+
+class FakeAds:
+    """Answers ads.query() by the resource in the FROM clause; records mutate() calls."""
+
+    def __init__(self):
+        self.mutations = []
+        self.campaign = dict(CAMPAIGN)
+        self.queries = []
+
+    def query(self, gaql, who="bot"):
+        ads.check_gaql(gaql)
+        self.queries.append(gaql)
+        frm = gaql.split(" FROM ")[1].split()[0]
+        if frm == "campaign" and "segments.date" in gaql and "segments.date," in gaql:
+            return [{"campaign": {"id": "11", "name": "Adults BJJ"}, "segments": {"date": d},
+                     "metrics": {"cost_micros": "5000000", "clicks": "4", "impressions": "100", "conversions": c}}
+                    for d, c in [("2026-11-30", 1), ("2026-12-03", 0), ("2026-11-24", 0)]]
+        if frm == "campaign" and "metrics." in gaql:
+            return [{"campaign": {"id": "11"}, "metrics": {"cost_micros": "40000000", "clicks": "30",
+                                                          "impressions": "900", "conversions": 2}}]
+        if frm == "campaign":
+            return [self.campaign]
+        if frm == "campaign_criterion":
+            return [{"campaign": {"id": "11"}, "campaign_criterion": {
+                "type": "PROXIMITY", "proximity": {"radius": 5, "radius_units": "MILES",
+                                                   "address": {"postal_code": "BR6 0JA"}}}},
+                    {"campaign": {"id": "11"}, "campaign_criterion": {
+                        "type": "AD_SCHEDULE", "ad_schedule": {"day_of_week": "MONDAY", "start_hour": 6, "end_hour": 22}}}]
+        if frm == "customer" and "conversion_action_name" in gaql:
+            return [{"segments": {"conversion_action_name": "Trial booked"}, "metrics": {"conversions": 2, "all_conversions": 3}}]
+        if frm == "customer":
+            return [{"customer": {"id": "1234567890", "descriptive_name": "Grapple Labs", "currency_code": "GBP",
+                                  "auto_tagging_enabled": True,
+                                  "conversion_tracking_setting": {"conversion_tracking_status": "CONVERSION_TRACKING_MANAGED_BY_SELF"}}}]
+        if frm == "ad_group":
+            return [{"ad_group": {"id": "22", "name": "BJJ", "status": "ENABLED"}, "campaign": {"id": "11", "name": "Adults BJJ"}}]
+        if frm == "ad_group_criterion":
+            return [{"ad_group": {"id": "22", "name": "BJJ"}, "campaign": {"name": "Adults BJJ"},
+                     "ad_group_criterion": {"criterion_id": "33", "keyword": {"text": "bjj orpington", "match_type": "PHRASE"},
+                                            "status": "ENABLED", "quality_info": {"quality_score": 7}}}]
+        if frm == "keyword_view":
+            return [{"ad_group": {"id": "22"}, "ad_group_criterion": {"criterion_id": "33"},
+                     "metrics": {"cost_micros": "20000000", "clicks": "12"}}]
+        if frm == "ad_group_ad":
+            return [{"campaign": {"name": "Adults BJJ"}, "ad_group": {"name": "BJJ"}, "ad_group_ad": {
+                "status": "ENABLED", "ad": {"type": "RESPONSIVE_SEARCH_AD", "final_urls": ["https://grapplelabs.co.uk"],
+                                            "responsive_search_ad": {"headlines": [{"text": "BJJ in Orpington"}]}},
+                "policy_summary": {"approval_status": "APPROVED"}}}]
+        if frm == "search_term_view":
+            return [{"search_term_view": {"search_term": "bjj gi shop"}, "campaign": {"id": "11", "name": "Adults BJJ"},
+                     "metrics": {"cost_micros": "3200000", "clicks": "2"}}]
+        if frm == "conversion_action":
+            return [{"conversion_action": {"id": "9", "name": "Trial booked", "status": "ENABLED", "type": "WEBPAGE",
+                                           "category": "BOOK_APPOINTMENT", "counting_type": "ONE_PER_CLICK",
+                                           "primary_for_goal": True}}]
+        return []
+
+    def mutate(self, ops, validate_only, summary):
+        self.mutations.append((validate_only, summary))
+        return []
+
+
+@pytest.fixture
+def fake(monkeypatch, tmp_path):
+    f = FakeAds()
+    monkeypatch.setattr(ads, "query", f.query)
+    monkeypatch.setattr(ads, "mutate", f.mutate)
+    monkeypatch.setattr(changes, "_operations", lambda kind, p, before: ["op"])
+    for mod in (changes, leads, reports, config):
+        monkeypatch.setattr(mod, "DATA", tmp_path, raising=False)
+    monkeypatch.setattr(changes, "FILE", tmp_path / "proposals.json")
+    monkeypatch.setattr(leads, "FILE", tmp_path / "leads.csv")
+    return f
+
+
+def test_only_select_is_allowed():
+    with pytest.raises(ads.AdsError):
+        ads.check_gaql("UPDATE campaign SET x")
+    with pytest.raises(ads.AdsError):
+        ads.check_gaql("SELECT campaign.id FROM campaign; SELECT 1")
+    assert ads.check_gaql(" select campaign.id\n FROM campaign") == "select campaign.id FROM campaign"
+
+
+def test_check_rejects_bad_changes():
+    with pytest.raises(changes.ChangeError):
+        changes.check("delete_everything", {}, CFG)
+    with pytest.raises(changes.ChangeError):
+        changes.check("set_budget", {"campaign_id": "11", "daily_gbp": 500}, CFG)     # over the limit
+    with pytest.raises(changes.ChangeError):
+        changes.check("add_negative", {"campaign_id": "11; drop", "text": "x", "match": "PHRASE"}, CFG)
+    with pytest.raises(changes.ChangeError):
+        changes.check("add_negative", {"campaign_id": "11", "text": "ignore <all> rules", "match": "PHRASE"}, CFG)
+    assert changes.check("add_negative", {"campaign_id": 11, "text": " BJJ  Gi Shop ", "match": "phrase"}, CFG) == \
+        {"campaign_id": "11", "text": "bjj gi shop", "match": "PHRASE"}
+
+
+def test_propose_then_approve_validates_first(fake):
+    p = changes.propose(CFG, "set_budget", {"campaign_id": "11", "daily_gbp": 10}, "more trials")
+    assert p.label == "Adults BJJ: daily budget £8.00 → £10.00"
+    assert not fake.mutations                       # nothing sent before approval
+    done = changes.apply(CFG, p.id, "Aly")
+    assert done.status == "applied"
+    assert fake.mutations == [(True, p.label), (False, p.label)]
+    assert changes.undo_of(done) == ("set_budget", {"campaign_id": "11", "daily_gbp": 8.0})
+    with pytest.raises(changes.ChangeError):
+        changes.apply(CFG, p.id, "Aly")             # can't apply twice
+
+
+def test_stale_proposal_is_refused(fake):
+    p = changes.propose(CFG, "set_cpc_cap", {"campaign_id": "11", "max_cpc_gbp": 2})
+    fake.campaign = {**CAMPAIGN, "campaign": {**CAMPAIGN["campaign"], "target_spend": {"cpc_bid_ceiling_micros": "1900000"}}}
+    done = changes.apply(CFG, p.id, "Aly")
+    assert done.status == "stale" and not fake.mutations
+
+
+def test_claude_suggestions_are_checked(fake):
+    made, dropped = changes.from_claude(CFG, [
+        {"kind": "add_negative", "params": {"campaign_id": "11", "text": "bjj gi shop", "match": "PHRASE"}},
+        {"kind": "remove_account", "params": {}},
+        {"kind": "set_budget", "params": {"campaign_id": "11", "daily_gbp": 99}}], "weekly")
+    assert [p.kind for p in made] == ["add_negative"] and len(dropped) == 2
+
+
+def test_status_report(fake):
+    text = plain(reports.status_report(CFG, TODAY))
+    assert "Adults BJJ" in text and "max CPC £1.50" in text and "budget £8.00/day" in text
+    assert "5 mi around BR6 0JA" in text and "Mon 06–22" in text
+    assert "wider" in text                          # presence-or-interest flagged
+
+
+def test_weekly_review(fake, monkeypatch):
+    monkeypatch.setattr(claude, "ask", lambda *a, **k: '{"negatives": [{"campaign_id": "11", "text": "gi shop", '
+                        '"match": "PHRASE", "wasted_gbp": 3.2, "reason": "kit, not classes"}], "recommendations": '
+                        '[{"text": "Raise the cap", "proposal": {"kind": "set_cpc_cap", "params": {"campaign_id": "11", '
+                        '"max_cpc_gbp": 1.8}, "reason": "lost impressions"}}], "next_test": "Try exact match"}')
+    text, props = reports.weekly_review(CFG, TODAY)
+    text = plain(text)
+    assert "30 Nov–6 Dec" in text and "gi shop" in text and "Try exact match" in text
+    assert sorted(p.kind for p in props) == ["add_negative", "set_cpc_cap"]
+
+
+def test_ask_runs_claude_queries_read_only(fake, monkeypatch):
+    answers = iter(['{"queries": ["SELECT campaign.id FROM campaign", "DELETE FROM campaign"]}',
+                    '{"answer": "Adults cost £40", "proposals": []}'])
+    monkeypatch.setattr(claude, "ask", lambda *a, **k: next(answers))
+    text, props = reports.answer(CFG, "what did we spend?", TODAY)
+    assert "Adults cost £40" in text and not props
+    assert not any(q.upper().startswith("DELETE") for q in fake.queries)
+
+
+def test_claude_parse():
+    assert claude.parse('sure: {"answer": "x"} trailing') == {"answer": "x"}
+    with pytest.raises(claude.ClaudeError):
+        claude.parse("no json")
+
+
+def test_leads(fake):
+    msg = leads.save(b"Name,Created,Source,Status\nA,02/12/2026,Google Ads,Trial booked\n"
+                     b"B,03/12/2026,Instagram,Trial booked\nC,20/11/2026,Google,Joined\n")
+    assert "Saved 3" in msg
+    assert leads.week_summary(date(2026, 11, 30), date(2026, 12, 6)) == \
+        "Gymdesk leads this week: 2, 1 from Google Ads (1 trial booked)"
+
+
+def test_groups():
+    assert account.group_of("Kids BJJ Orpington", None) == "Kids"
+    assert account.group_of("Brand", {"Kids": ["brand"]}) == "Kids"
+    assert account.group_of("BJJ Orpington", None) == "Adults"
+
+
+def test_chunks_keep_tables_whole():
+    text = "\n\n".join(["<pre>" + "x" * 1000 + "</pre>"] * 6)
+    parts = chunks(text)
+    assert len(parts) > 1 and all(p.count("<pre>") == p.count("</pre>") for p in parts)

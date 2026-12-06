@@ -1,0 +1,29 @@
+[project]
+name = "grapplelabs-ads"
+version = "0.1.0"
+description = "Google Ads monitoring for Grapple Labs, in Telegram; every change needs an approval tap"
+requires-python = ">=3.11"
+dependencies = [
+    "google-ads>=28.0",
+    "google-auth-oauthlib>=1.2",
+    "requests>=2.31",
+    "pyyaml>=6.0",
+    "python-dotenv>=1.0",
+    "python-telegram-bot[job-queue]>=21.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+grapplelabs-ads = "grapplelabs_ads.__main__:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "tests"]
