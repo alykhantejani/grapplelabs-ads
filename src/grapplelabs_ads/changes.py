@@ -35,7 +35,20 @@ KINDS = {
     "set_cpc_cap": (("campaign_id", "max_cpc_gbp"), "change the Maximise clicks max CPC"),
     "pause_campaign": (("campaign_id",), "pause a campaign"),
     "enable_campaign": (("campaign_id",), "re-enable a paused campaign"),
+    "set_location_mode": (("campaign_id", "mode"),
+                          "who sees the ads: PRESENCE (people in the area) or PRESENCE_OR_INTEREST (also people "
+                          "searching about it from elsewhere)"),
+    "set_ad_url": (("ad_id", "url"), "change an ad's landing page (only the gym's own website)"),
+    "use_max_clicks": (("campaign_id", "max_cpc_gbp"), "switch a campaign's bidding to Maximise clicks with a max CPC"),
+    "use_max_conversions": (("campaign_id",), "switch a campaign's bidding to Maximise conversions"),
+    "set_campaign_goal": (("campaign_id", "category", "origin", "biddable"),
+                          "choose whether a conversion goal (category + origin) is one the campaign bids for"),
+    "add_booking_conversion": (("name",), "create a website conversion action for booked trials"),
 }
+MODES = ("PRESENCE", "PRESENCE_OR_INTEREST")
+GOAL_CATEGORIES = ("BOOK_APPOINTMENT", "PAGE_VIEW", "GET_DIRECTIONS", "ENGAGEMENT", "SUBMIT_LEAD_FORM", "CONTACT",
+                   "SIGNUP", "PHONE_CALL_LEAD", "REQUEST_QUOTE", "QUALIFIED_LEAD", "CONVERTED_LEAD")
+GOAL_ORIGINS = ("WEBSITE", "GOOGLE_HOSTED", "CALL_FROM_ADS", "APP", "STORE")
 
 
 class ChangeError(ValueError):
@@ -139,14 +152,54 @@ def check(kind: str, params: dict, cfg: Config) -> dict:
             out[k] = _money(v, "daily budget", float(cfg.get("limits.max_daily_budget_gbp", 20)))
         elif k == "max_cpc_gbp":
             out[k] = _money(v, "max CPC", float(cfg.get("limits.max_cpc_gbp", 4)))
+        elif k == "mode":
+            out[k] = _choice(v, MODES, "mode")
+        elif k == "category":
+            out[k] = _choice(v, GOAL_CATEGORIES, "goal category")
+        elif k == "origin":
+            out[k] = _choice(v, GOAL_ORIGINS, "goal origin")
+        elif k == "biddable":
+            if str(v).lower() not in ("true", "false", "1", "0", "yes", "no"):
+                raise ChangeError("biddable must be true or false")
+            out[k] = str(v).lower() in ("true", "1", "yes")
+        elif k == "url":
+            out[k] = _url(v, cfg)
+        elif k == "name":
+            out[k] = _name(v)
     return out
+
+
+def _choice(v, allowed: tuple, name: str) -> str:
+    x = str(v).upper().strip()
+    if x not in allowed:
+        raise ChangeError(f"{name} must be one of {', '.join(allowed)}")
+    return x
+
+
+def _url(v, cfg: Config) -> str:
+    from urllib.parse import urlsplit
+
+    u = str(v or "").strip()
+    parts = urlsplit(u)
+    hosts = [h.lower() for h in cfg.get("limits.ad_url_hosts", ["grapplelabs.co.uk", "www.grapplelabs.co.uk"])]
+    if parts.scheme != "https" or (parts.hostname or "").lower() not in hosts or len(u) > 200 or " " in u:
+        raise ChangeError(f"landing page must be an https link on {', '.join(hosts)} (limits.ad_url_hosts), got {u!r}")
+    return u
+
+
+def _name(v) -> str:
+    t = " ".join(str(v or "").split())
+    if not t or len(t) > 60 or not re.fullmatch(r"[\w\s'&+.()-]+", t):
+        raise ChangeError(f"name {v!r} isn't allowed (letters, numbers and spaces, up to 60 characters)")
+    return t
 
 
 # ---- what the account looks like now ---------------------------------------------
 def _campaign_now(campaign_id: str) -> dict:
     rows = ads.query("SELECT campaign.id, campaign.name, campaign.status, campaign.bidding_strategy_type, "
                      "campaign.target_spend.cpc_bid_ceiling_micros, campaign_budget.id, "
-                     "campaign_budget.amount_micros, campaign_budget.explicitly_shared "
+                     "campaign_budget.amount_micros, campaign_budget.explicitly_shared, "
+                     "campaign.geo_target_type_setting.positive_geo_target_type "
                      f"FROM campaign WHERE campaign.id = {campaign_id}", who="change-check")
     if not rows:
         raise ChangeError(f"campaign {campaign_id} not found")
@@ -156,7 +209,8 @@ def _campaign_now(campaign_id: str) -> dict:
             "cpc_cap": round(gbp(num(r, "campaign.target_spend.cpc_bid_ceiling_micros")), 2),
             "budget_id": str(get(r, "campaign_budget.id", "")),
             "budget": round(gbp(num(r, "campaign_budget.amount_micros")), 2),
-            "budget_shared": bool(get(r, "campaign_budget.explicitly_shared", False))}
+            "budget_shared": bool(get(r, "campaign_budget.explicitly_shared", False)),
+            "geo_type": get(r, "campaign.geo_target_type_setting.positive_geo_target_type", "")}
 
 
 def _keyword_now(ad_group_id: str, criterion_id: str) -> dict:
@@ -182,7 +236,40 @@ def _ad_group_now(ad_group_id: str) -> dict:
             "status": get(rows[0], "ad_group.status", "")}
 
 
+def _ad_now(ad_id: str) -> dict:
+    rows = ads.query("SELECT ad_group_ad.ad.id, ad_group_ad.ad.final_urls, ad_group_ad.status, ad_group.name, "
+                     f"campaign.name FROM ad_group_ad WHERE ad_group_ad.ad.id = {ad_id}", who="change-check")
+    if not rows:
+        raise ChangeError(f"ad {ad_id} not found")
+    r = rows[0]
+    urls = get(r, "ad_group_ad.ad.final_urls", []) or []
+    return {"url": urls[0] if urls else "", "urls": len(urls), "status": get(r, "ad_group_ad.status", ""),
+            "ad_group": get(r, "ad_group.name", ""), "campaign": get(r, "campaign.name", "")}
+
+
+def _goal_now(campaign_id: str, category: str, origin: str) -> dict:
+    camp = _campaign_now(campaign_id)
+    rows = ads.query("SELECT campaign_conversion_goal.biddable FROM campaign_conversion_goal "
+                     f"WHERE campaign.id = {campaign_id} AND campaign_conversion_goal.category = '{category}' "
+                     f"AND campaign_conversion_goal.origin = '{origin}'", who="change-check")
+    if not rows:
+        raise ChangeError(f"{camp['name']} has no {category} / {origin} goal")
+    return {"name": camp["name"], "biddable": bool(get(rows[0], "campaign_conversion_goal.biddable", False))}
+
+
+def _conversions_now() -> dict:
+    rows = ads.query("SELECT conversion_action.name, conversion_action.status FROM conversion_action "
+                     "WHERE conversion_action.status != 'REMOVED'", who="change-check")
+    return {"names": sorted(get(r, "conversion_action.name", "") for r in rows)}
+
+
 def snapshot(kind: str, p: dict) -> dict:
+    if kind == "set_campaign_goal":
+        return _goal_now(p["campaign_id"], p["category"], p["origin"])
+    if kind == "add_booking_conversion":
+        return _conversions_now()
+    if "ad_id" in p:
+        return _ad_now(p["ad_id"])
     if "campaign_id" in p:
         return _campaign_now(p["campaign_id"])
     if "criterion_id" in p:
@@ -193,7 +280,13 @@ def snapshot(kind: str, p: dict) -> dict:
 # The fields that must not have changed between proposal and approval
 WATCH = {"set_budget": ("budget", "budget_id"), "set_cpc_cap": ("cpc_cap", "bidding"),
          "pause_campaign": ("status",), "enable_campaign": ("status",),
-         "pause_keyword": ("status", "text"), "enable_keyword": ("status", "text")}
+         "pause_keyword": ("status", "text"), "enable_keyword": ("status", "text"),
+         "set_location_mode": ("geo_type",), "set_ad_url": ("url",), "use_max_clicks": ("bidding",),
+         "use_max_conversions": ("bidding",), "set_campaign_goal": ("biddable",), "add_booking_conversion": ("names",)}
+
+NICE_MODE = {"PRESENCE": "people in the area", "PRESENCE_OR_INTEREST": "people in, or interested in, the area"}
+NICE_BIDDING = {"TARGET_SPEND": "Maximise clicks", "MAXIMIZE_CLICKS": "Maximise clicks",
+                "MAXIMIZE_CONVERSIONS": "Maximise conversions"}
 
 
 def describe(kind: str, p: dict, before: dict) -> str:
@@ -210,6 +303,22 @@ def describe(kind: str, p: dict, before: dict) -> str:
     if kind == "set_cpc_cap":
         old = f"£{before['cpc_cap']:.2f}" if before.get("cpc_cap") else "none"
         return f"{camp}: max CPC {old} → £{p['max_cpc_gbp']:.2f}"
+    if kind == "set_location_mode":
+        return (f"{camp}: show ads to {NICE_MODE.get(p['mode'], p['mode'])} "
+                f"(now: {NICE_MODE.get(before.get('geo_type'), before.get('geo_type') or '?')})")
+    if kind == "set_ad_url":
+        return f"Ad in {camp} › {before.get('ad_group', '')}: landing page {before.get('url') or '?'} → {p['url']}"
+    if kind == "use_max_clicks":
+        now = NICE_BIDDING.get(before.get("bidding"), before.get("bidding"))
+        return f"{camp}: bidding {now} → Maximise clicks, max CPC £{p['max_cpc_gbp']:.2f}"
+    if kind == "use_max_conversions":
+        now = NICE_BIDDING.get(before.get("bidding"), before.get("bidding"))
+        return f"{camp}: bidding {now} → Maximise conversions"
+    if kind == "set_campaign_goal":
+        goal = f"{p['category'].replace('_', ' ').lower()} ({p['origin'].replace('_', ' ').lower()})"
+        return (f"{camp}: {'bid for' if p['biddable'] else 'stop bidding for'} the “{goal}” goal")
+    if kind == "add_booking_conversion":
+        return f"Create conversion action “{p['name']}” (website, book appointment, one per click, primary)"
     return f"{'Pause' if kind == 'pause_campaign' else 'Re-enable'} campaign {camp}"
 
 
@@ -228,6 +337,21 @@ def propose(cfg: Config, kind: str, params: dict, reason: str = "", source: str 
         raise ChangeError(f"keyword “{before.get('text')}” isn't active ({before.get('status')})")
     if kind == "enable_keyword" and before.get("status") != "PAUSED":
         raise ChangeError(f"keyword “{before.get('text')}” isn't paused ({before.get('status')})")
+    if kind == "set_location_mode" and before.get("geo_type") == p["mode"]:
+        raise ChangeError(f"{before['name']} already shows ads to {NICE_MODE[p['mode']]}")
+    if kind == "set_ad_url":
+        if before.get("url") == p["url"]:
+            raise ChangeError("that ad already lands on that page")
+        if before.get("urls", 0) > 1:
+            raise ChangeError("that ad has more than one landing page: change it in the Google Ads app")
+    if kind == "use_max_clicks" and before.get("bidding") in ("TARGET_SPEND", "MAXIMIZE_CLICKS"):
+        raise ChangeError(f"{before['name']} is already on Maximise clicks: use set_cpc_cap to change the max CPC")
+    if kind == "use_max_conversions" and before.get("bidding") == "MAXIMIZE_CONVERSIONS":
+        raise ChangeError(f"{before['name']} is already on Maximise conversions")
+    if kind == "set_campaign_goal" and before.get("biddable") == p["biddable"]:
+        raise ChangeError("that goal is already set that way")
+    if kind == "add_booking_conversion" and p["name"] in before.get("names", []):
+        raise ChangeError(f"a conversion action called “{p['name']}” already exists")
     prop = Proposal(id=secrets.token_hex(4), kind=kind, params=p, reason=str(reason)[:400], source=source,
                     created=datetime.now().isoformat(timespec="seconds"), before=before,
                     label=describe(kind, p, before))
@@ -293,6 +417,56 @@ def _operations(kind: str, p: dict, before: dict) -> list:
                        else c.enums.CampaignStatusEnum.ENABLED)
         mask(op, camp)
         c.copy_from(mo.campaign_operation, op)
+    elif kind == "set_location_mode":
+        op = c.get_type("CampaignOperation")
+        camp = op.update
+        camp.resource_name = c.get_service("CampaignService").campaign_path(cid, p["campaign_id"])
+        camp.geo_target_type_setting.positive_geo_target_type = getattr(
+            c.enums.PositiveGeoTargetTypeEnum, p["mode"])
+        mask(op, camp)
+        c.copy_from(mo.campaign_operation, op)
+    elif kind == "set_ad_url":
+        op = c.get_type("AdOperation")
+        ad = op.update
+        ad.resource_name = c.get_service("AdService").ad_path(cid, p["ad_id"])
+        ad.final_urls.append(p["url"])
+        mask(op, ad)
+        c.copy_from(mo.ad_operation, op)
+    elif kind == "use_max_clicks":
+        op = c.get_type("CampaignOperation")
+        camp = op.update
+        camp.resource_name = c.get_service("CampaignService").campaign_path(cid, p["campaign_id"])
+        camp.target_spend.cpc_bid_ceiling_micros = int(round(p["max_cpc_gbp"] * 1_000_000))
+        mask(op, camp)
+        c.copy_from(mo.campaign_operation, op)
+    elif kind == "use_max_conversions":
+        op = c.get_type("CampaignOperation")
+        camp = op.update
+        camp.resource_name = c.get_service("CampaignService").campaign_path(cid, p["campaign_id"])
+        camp.maximize_conversions.target_cpa_micros = 0      # no target CPA
+        op.update_mask.paths.append("maximize_conversions.target_cpa_micros")
+        c.copy_from(mo.campaign_operation, op)
+    elif kind == "set_campaign_goal":
+        op = c.get_type("CampaignConversionGoalOperation")
+        g = op.update
+        g.resource_name = c.get_service("CampaignConversionGoalService").campaign_conversion_goal_path(
+            cid, p["campaign_id"], p["category"], p["origin"])
+        g.biddable = p["biddable"]
+        op.update_mask.paths.append("biddable")                # false is a default value, so name it
+        c.copy_from(mo.campaign_conversion_goal_operation, op)
+    elif kind == "add_booking_conversion":
+        op = c.get_type("ConversionActionOperation")
+        ca = op.create
+        ca.name = p["name"]
+        ca.type_ = c.enums.ConversionActionTypeEnum.WEBPAGE
+        ca.category = c.enums.ConversionActionCategoryEnum.BOOK_APPOINTMENT
+        ca.status = c.enums.ConversionActionStatusEnum.ENABLED
+        ca.counting_type = c.enums.ConversionActionCountingTypeEnum.ONE_PER_CLICK
+        ca.click_through_lookback_window_days = 30
+        ca.primary_for_goal = True
+        ca.value_settings.default_value = 0
+        ca.value_settings.always_use_default_value = True
+        c.copy_from(mo.conversion_action_operation, op)
     else:
         raise ChangeError(f"unknown change {kind!r}")
     return [mo]
@@ -347,6 +521,16 @@ def undo_of(p: Proposal) -> tuple[str, dict] | None:
         return "enable_keyword", dict(p.params)
     if p.kind == "enable_keyword":
         return "pause_keyword", dict(p.params)
+    if p.kind == "set_location_mode" and b.get("geo_type") in MODES:
+        return "set_location_mode", {"campaign_id": p.params["campaign_id"], "mode": b["geo_type"]}
+    if p.kind == "set_ad_url" and b.get("url"):
+        return "set_ad_url", {"ad_id": p.params["ad_id"], "url": b["url"]}
+    if p.kind == "use_max_clicks" and b.get("bidding") == "MAXIMIZE_CONVERSIONS":
+        return "use_max_conversions", {"campaign_id": p.params["campaign_id"]}
+    if p.kind == "use_max_conversions" and b.get("bidding") in ("TARGET_SPEND", "MAXIMIZE_CLICKS") and b.get("cpc_cap"):
+        return "use_max_clicks", {"campaign_id": p.params["campaign_id"], "max_cpc_gbp": b["cpc_cap"]}
+    if p.kind == "set_campaign_goal":
+        return "set_campaign_goal", {**p.params, "biddable": not p.params["biddable"]}
     return None
 
 

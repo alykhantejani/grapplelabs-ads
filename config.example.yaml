@@ -11,6 +11,7 @@ limits:
   max_daily_budget_gbp: 15
   max_cpc_gbp: 3
   max_proposals: 12     # per weekly review or /ask answer
+  ad_url_hosts: [grapplelabs.co.uk, www.grapplelabs.co.uk]   # ads may only land on these sites
 
 # Which campaigns count as Adults or Kids in the reports (matched on the campaign name).
 # Without this, names containing kid/junior/child/teen/youth are Kids and the rest Adults.

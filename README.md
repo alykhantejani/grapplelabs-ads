@@ -21,12 +21,16 @@ A Telegram bot for the Grapple Labs Google Ads account. It reports what's runnin
 - **Reading:** every query goes through `ads.query()`. Anything that isn't a single `SELECT` is refused before it's sent, and each query is logged to `data/queries.log`.
 - **Changing:** only `changes.apply()` calls `ads.mutate()`, and only after an approver taps ✅ Approve. Approvers are the Telegram users in `TELEGRAM_APPROVER_IDS`; anyone else gets "Only approvers can do that".
 - **Allowed changes:** only these kinds, each with checked parameters:
-  - add or pause a negative keyword, add a keyword, pause or re-enable a keyword;
+  - add a negative keyword, add a keyword, pause or re-enable a keyword;
   - change a daily budget or the max CPC, up to the caps in `config.yaml` (`limits`);
-  - pause or re-enable a campaign.
+  - pause or re-enable a campaign;
+  - who sees the ads: people in the area, or also people interested in it;
+  - an ad's landing page, only on the sites in `limits.ad_url_hosts`;
+  - bidding: Maximise clicks (with a max CPC under the cap) or Maximise conversions;
+  - which conversion goals a campaign bids for, and creating a "booked trial" conversion action.
   Claude's suggestions are turned into one of these or dropped. Shared budgets are refused.
 - **Stale proposals:** when a change is proposed, the bot records what the account looks like then. On approval it reads the account again, and refuses if someone changed it in the meantime.
-- **Applying:** each change is sent with `validate_only` first, then for real. It's logged to `data/changes.log`. Budget, CPC and pause/enable changes get an ↩️ Undo button, which also needs approval.
+- **Applying:** each change is sent with `validate_only` first, then for real. It's logged to `data/changes.log`. Budget, CPC, pause/enable, area, landing page, bidding and goal changes get an ↩️ Undo button, which also needs approval.
 - **Claude:** runs in `claude-sandbox` (from grapplelabs-ops): no tools, and it can only reach api.anthropic.com. It never holds Google credentials. Search terms and ad text are given to it as untrusted data.
 
 ## Setting up Google Ads access (once)

@@ -57,6 +57,11 @@ class FakeAds:
         if frm == "keyword_view":
             return [{"ad_group": {"id": "22"}, "ad_group_criterion": {"criterion_id": "33"},
                      "metrics": {"cost_micros": "20000000", "clicks": "12"}}]
+        if frm == "ad_group_ad" and "ad_group_ad.ad.id =" in gaql:
+            return [{"ad_group_ad": {"status": "ENABLED", "ad": {"id": "44", "final_urls": ["https://www.grapplelabs.co.uk"]}},
+                     "ad_group": {"name": "BJJ"}, "campaign": {"name": "Adults BJJ"}}]
+        if frm == "campaign_conversion_goal":
+            return [{"campaign_conversion_goal": {"biddable": True}}]
         if frm == "ad_group_ad":
             return [{"campaign": {"name": "Adults BJJ"}, "ad_group": {"name": "BJJ"}, "ad_group_ad": {
                 "status": "ENABLED", "ad": {"type": "RESPONSIVE_SEARCH_AD", "final_urls": ["https://grapplelabs.co.uk"],
@@ -188,3 +193,67 @@ def test_chunks_keep_tables_whole():
     text = "\n\n".join(["<pre>" + "x" * 1000 + "</pre>"] * 6)
     parts = chunks(text)
     assert len(parts) > 1 and all(p.count("<pre>") == p.count("</pre>") for p in parts)
+
+
+def test_new_kinds_propose_describe_and_undo(fake):
+    p = changes.propose(CFG, "set_location_mode", {"campaign_id": "11", "mode": "presence"})
+    assert p.label == "Adults BJJ: show ads to people in the area (now: people in, or interested in, the area)"
+    assert changes.undo_of(p) == ("set_location_mode", {"campaign_id": "11", "mode": "PRESENCE_OR_INTEREST"})
+    with pytest.raises(changes.ChangeError):
+        changes.propose(CFG, "set_location_mode", {"campaign_id": "11", "mode": "PRESENCE_OR_INTEREST"})
+
+    p = changes.propose(CFG, "set_ad_url", {"ad_id": "44", "url": "https://grapplelabs.co.uk/book"})
+    assert "https://www.grapplelabs.co.uk → https://grapplelabs.co.uk/book" in p.label
+    for bad in ("http://grapplelabs.co.uk/book", "https://evil.example/book", "https://grapplelabs.co.uk.evil.com/"):
+        with pytest.raises(changes.ChangeError):
+            changes.check("set_ad_url", {"ad_id": "44", "url": bad}, CFG)
+
+    with pytest.raises(changes.ChangeError):         # already on Maximise clicks
+        changes.propose(CFG, "use_max_clicks", {"campaign_id": "11", "max_cpc_gbp": 1})
+    with pytest.raises(changes.ChangeError):         # over the CPC limit
+        changes.check("use_max_clicks", {"campaign_id": "11", "max_cpc_gbp": 9}, CFG)
+    fake.campaign = {**CAMPAIGN, "campaign": {**CAMPAIGN["campaign"], "bidding_strategy_type": "MAXIMIZE_CONVERSIONS",
+                                              "target_spend": {}}}
+    p = changes.propose(CFG, "use_max_clicks", {"campaign_id": "11", "max_cpc_gbp": 1})
+    assert p.label == "Adults BJJ: bidding Maximise conversions → Maximise clicks, max CPC £1.00"
+    assert changes.undo_of(p) == ("use_max_conversions", {"campaign_id": "11"})
+
+    p = changes.propose(CFG, "set_campaign_goal", {"campaign_id": "11", "category": "page_view", "origin": "website",
+                                                   "biddable": "false"})
+    assert p.label == "Adults BJJ: stop bidding for the “page view (website)” goal"
+    assert changes.undo_of(p)[1]["biddable"] is True
+
+    with pytest.raises(changes.ChangeError):         # the fake account already has one
+        changes.propose(CFG, "add_booking_conversion", {"name": "Trial booked"})
+    p = changes.propose(CFG, "add_booking_conversion", {"name": "Trial booked (Gymdesk)"})
+    assert changes.apply(CFG, p.id, "Aly").status == "applied"
+
+
+def test_new_kinds_build_valid_requests(monkeypatch):
+    """Build each new change with the real Google Ads types (no network)."""
+    from google.ads.googleads.client import GoogleAdsClient
+    from google.auth.credentials import AnonymousCredentials
+
+    c = GoogleAdsClient(credentials=AnonymousCredentials(), developer_token="x", use_proto_plus=True)
+    monkeypatch.setattr(ads, "client", lambda: c)
+    monkeypatch.setattr(ads, "customer_id", lambda: "1234567890")
+    cases = [("set_location_mode", {"campaign_id": "11", "mode": "PRESENCE"}, "campaign_operation",
+              ["geo_target_type_setting.positive_geo_target_type"]),
+             ("set_ad_url", {"ad_id": "44", "url": "https://grapplelabs.co.uk/book"}, "ad_operation", ["final_urls"]),
+             ("use_max_clicks", {"campaign_id": "11", "max_cpc_gbp": 1.0}, "campaign_operation",
+              ["target_spend.cpc_bid_ceiling_micros"]),
+             ("use_max_conversions", {"campaign_id": "11"}, "campaign_operation",
+              ["maximize_conversions.target_cpa_micros"]),
+             ("set_campaign_goal", {"campaign_id": "11", "category": "PAGE_VIEW", "origin": "WEBSITE", "biddable": False},
+              "campaign_conversion_goal_operation", ["biddable"]),
+             ("add_booking_conversion", {"name": "Trial booked"}, "conversion_action_operation", None)]
+    for kind, params, field, paths in cases:
+        [mo] = changes._operations(kind, params, {})
+        op = getattr(mo, field)
+        assert mo._pb.WhichOneof("operation") == field, kind
+        if paths is not None:
+            assert [x for x in op.update_mask.paths if x != "resource_name"] == paths, kind
+    [mo] = changes._operations("set_campaign_goal", {"campaign_id": "11", "category": "PAGE_VIEW", "origin": "WEBSITE",
+                                                     "biddable": False}, {})
+    assert mo.campaign_conversion_goal_operation.update.resource_name == \
+        "customers/1234567890/campaignConversionGoals/11~PAGE_VIEW~WEBSITE"
