@@ -306,3 +306,26 @@ def test_copy_kinds_build_valid_requests(monkeypatch):
         assert link_op.campaign_asset_operation.create.asset == asset_op.asset_operation.create.resource_name
     [mo] = changes._operations("remove_campaign_asset", {"campaign_id": "11", "asset_id": "9", "field_type": "CALLOUT"}, {})
     assert mo.campaign_asset_operation.remove == "customers/1234567890/campaignAssets/11~9~CALLOUT"
+
+
+def test_images(monkeypatch, tmp_path):
+    from PIL import Image
+    from google.ads.googleads.client import GoogleAdsClient
+    from google.auth.credentials import AnonymousCredentials
+
+    monkeypatch.setattr(changes, "IMAGES", tmp_path)
+    Image.new("RGB", (1200, 628)).save(tmp_path / "wide.jpg")
+    Image.new("RGB", (1200, 1200)).save(tmp_path / "sq.jpg")
+    Image.new("RGB", (1000, 700)).save(tmp_path / "odd.jpg")
+    assert changes.check("add_image", {"campaign_id": "11", "file": "wide.jpg"}, CFG)["shape"] == "landscape"
+    assert changes.check("add_image", {"campaign_id": "11", "file": "sq.jpg"}, CFG)["shape"] == "square"
+    for bad in ("odd.jpg", "missing.jpg", "../etc/passwd", "x.gif"):
+        with pytest.raises(changes.ChangeError):
+            changes.check("add_image", {"campaign_id": "11", "file": bad}, CFG)
+    c = GoogleAdsClient(credentials=AnonymousCredentials(), developer_token="x", use_proto_plus=True)
+    monkeypatch.setattr(ads, "client", lambda: c)
+    monkeypatch.setattr(ads, "customer_id", lambda: "1234567890")
+    asset_op, link_op = changes._operations("add_image", {"campaign_id": "11", "file": "wide.jpg", "shape": "landscape"}, {})
+    assert asset_op.asset_operation.create.image_asset.data[:2] == b"\xff\xd8"
+    assert link_op.campaign_asset_operation.create.field_type.name == "AD_IMAGE"
+    assert changes.check("remove_campaign_asset", {"campaign_id": "11", "asset_id": "9", "field_type": "ad_image"}, CFG)

@@ -54,9 +54,15 @@ KINDS = {
     "add_sitelink": (("campaign_id", "link_text", "url", "line1", "line2"),
                      "add a sitelink (text up to 25 characters, two lines up to 35) to a campaign"),
     "remove_campaign_asset": (("campaign_id", "asset_id", "field_type"),
-                              "remove a callout, structured snippet or sitelink from a campaign"),
+                              "remove a callout, structured snippet, sitelink or image from a campaign"),
+    "add_image": (("campaign_id", "file"),
+                  "add an image to a campaign: a JPEG or PNG already saved in data/images on the Pi, "
+                  "landscape 1.91:1, square or portrait 4:5"),
 }
-ASSET_FIELDS = ("CALLOUT", "STRUCTURED_SNIPPET", "SITELINK")
+ASSET_FIELDS = ("CALLOUT", "STRUCTURED_SNIPPET", "SITELINK", "AD_IMAGE")
+IMAGES = DATA / "images"
+# Google's image sizes: (ratio, minimum width, minimum height)
+IMAGE_SHAPES = {"landscape": (1.91, 600, 314), "square": (1.0, 300, 300), "portrait": (0.8, 480, 600)}
 SNIPPET_HEADERS = ("Amenities", "Brands", "Courses", "Degree programs", "Destinations", "Featured hotels",
                    "Insurance coverage", "Models", "Neighborhoods", "Service catalog", "Shows", "Styles", "Types")
 AD_TEXT = r"[\w\s'&+.,!?£%:()/–—-]+"
@@ -194,6 +200,8 @@ def check(kind: str, params: dict, cfg: Config) -> dict:
             out[k] = h
         elif k == "field_type":
             out[k] = _choice(v, ASSET_FIELDS, "field type")
+        elif k == "file":
+            out[k], out["shape"] = _image(v)
     if kind == "add_callout":
         out["text"] = _copy(params["text"], 25, "callout")
     if kind == "add_sitelink":
@@ -201,6 +209,28 @@ def check(kind: str, params: dict, cfg: Config) -> dict:
         out["line1"] = _copy(params["line1"], 35, "sitelink line")
         out["line2"] = _copy(params["line2"], 35, "sitelink line")
     return out
+
+
+def _image(v) -> tuple[str, str]:
+    """A file name in data/images that's an image of a shape Google accepts, under 5 MB."""
+    from PIL import Image
+
+    name = str(v or "").strip()
+    if not re.fullmatch(r"[\w.-]{1,80}\.(jpe?g|png)", name, re.I):
+        raise ChangeError(f"image must be a .jpg or .png file name in data/images, got {name!r}")
+    path = IMAGES / name
+    if not path.is_file():
+        raise ChangeError(f"{name} isn't in data/images")
+    if path.stat().st_size > 5_000_000:
+        raise ChangeError(f"{name} is over Google's 5 MB limit")
+    with Image.open(path) as im:
+        w, h = im.size
+        if im.format not in ("JPEG", "PNG"):
+            raise ChangeError(f"{name} is {im.format}, not JPEG or PNG")
+    for shape, (ratio, mw, mh) in IMAGE_SHAPES.items():
+        if abs(w / h - ratio) <= 0.01 * ratio and w >= mw and h >= mh:
+            return name, shape
+    raise ChangeError(f"{name} is {w}x{h}: it must be 1.91:1, 1:1 or 4:5, and at least 600x314, 300x300 or 480x600")
 
 
 def _shown(text: str) -> str:
@@ -337,15 +367,16 @@ def _ad_text_now(ad_id: str) -> dict:
 
 def _assets_now(campaign_id: str) -> dict:
     camp = _campaign_now(campaign_id)
-    rows = ads.query("SELECT campaign.id, asset.id, campaign_asset.field_type, campaign_asset.status, "
+    rows = ads.query("SELECT campaign.id, asset.id, campaign_asset.field_type, campaign_asset.status, asset.name, "
                      "asset.callout_asset.callout_text, asset.sitelink_asset.link_text, "
                      "asset.structured_snippet_asset.header, asset.structured_snippet_asset.values "
                      f"FROM campaign_asset WHERE campaign.id = {campaign_id} AND campaign_asset.status != 'REMOVED' "
-                     "AND campaign_asset.field_type IN ('CALLOUT', 'SITELINK', 'STRUCTURED_SNIPPET')",
+                     "AND campaign_asset.field_type IN ('CALLOUT', 'SITELINK', 'STRUCTURED_SNIPPET', 'AD_IMAGE')",
                      who="change-check")
     linked = {}
     for r in rows:
         text = (get(r, "asset.callout_asset.callout_text") or get(r, "asset.sitelink_asset.link_text")
+                or (get(r, "asset.name") if get(r, "campaign_asset.field_type") == "AD_IMAGE" else None)
                 or ((get(r, "asset.structured_snippet_asset.header") or "") + ": "
                     + ", ".join(get(r, "asset.structured_snippet_asset.values", []) or [])))
         linked[f"{get(r, 'asset.id')}~{get(r, 'campaign_asset.field_type')}"] = text
@@ -360,7 +391,7 @@ def _assets_now(campaign_id: str) -> dict:
 def snapshot(kind: str, p: dict) -> dict:
     if kind == "set_ad_text":
         return _ad_text_now(p["ad_id"])
-    if kind in ("stop_auto_text", "add_callout", "add_snippet", "add_sitelink", "remove_campaign_asset"):
+    if kind in ("stop_auto_text", "add_callout", "add_snippet", "add_sitelink", "remove_campaign_asset", "add_image"):
         return _assets_now(p["campaign_id"])
     if kind == "set_campaign_goal":
         return _goal_now(p["campaign_id"], p["category"], p["origin"])
@@ -430,6 +461,8 @@ def describe(kind: str, p: dict, before: dict) -> str:
         return f"{camp}: add snippet {p['header']}: {', '.join(p['values'])}"
     if kind == "add_sitelink":
         return f"{camp}: add sitelink “{p['link_text']}” → {p['url']} ({p['line1']} / {p['line2']})"
+    if kind == "add_image":
+        return f"{camp}: add {p['shape']} image {p['file']}"
     if kind == "remove_campaign_asset":
         what = before.get("linked", {}).get(f"{p['asset_id']}~{p['field_type']}", p["asset_id"])
         return f"{camp}: remove {p['field_type'].replace('_', ' ').lower()} “{what}”"
@@ -473,6 +506,8 @@ def propose(cfg: Config, kind: str, params: dict, reason: str = "", source: str 
     texts = {t.lower() for t in before.get("linked", {}).values()}
     if kind == "add_callout" and p["text"].lower() in texts:
         raise ChangeError(f"callout “{p['text']}” is already there")
+    if kind == "add_image" and p["file"].lower() in texts:
+        raise ChangeError(f"image {p['file']} is already on the campaign")
     if kind == "add_sitelink" and p["link_text"].lower() in texts:
         raise ChangeError(f"sitelink “{p['link_text']}” is already there")
     if kind == "remove_campaign_asset" and f"{p['asset_id']}~{p['field_type']}" not in before.get("linked", {}):
@@ -617,7 +652,7 @@ def _operations(kind: str, p: dict, before: dict) -> list:
             camp.asset_automation_settings.append(s)
         op.update_mask.paths.append("asset_automation_settings")
         c.copy_from(mo.campaign_operation, op)
-    elif kind in ("add_callout", "add_snippet", "add_sitelink"):
+    elif kind in ("add_callout", "add_snippet", "add_sitelink", "add_image"):
         # Create the asset with a temporary id and link it to the campaign in the same request.
         temp = c.get_service("AssetService").asset_path(cid, "-1")
         aop = c.get_type("AssetOperation")
@@ -630,6 +665,11 @@ def _operations(kind: str, p: dict, before: dict) -> list:
             asset.structured_snippet_asset.header = p["header"]
             asset.structured_snippet_asset.values.extend(p["values"])
             field = c.enums.AssetFieldTypeEnum.STRUCTURED_SNIPPET
+        elif kind == "add_image":
+            asset.name = p["file"]
+            asset.type_ = c.enums.AssetTypeEnum.IMAGE
+            asset.image_asset.data = (IMAGES / p["file"]).read_bytes()
+            field = c.enums.AssetFieldTypeEnum.AD_IMAGE
         else:
             asset.sitelink_asset.link_text = p["link_text"]
             asset.sitelink_asset.description1 = p["line1"]
