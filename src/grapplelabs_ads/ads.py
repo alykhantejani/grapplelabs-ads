@@ -148,6 +148,8 @@ def mutate(operations: list, validate_only: bool, summary: str) -> list[str]:
 def get(row: dict, dotted: str, default=None):
     node = row
     for part in dotted.split("."):
+        if isinstance(node, dict) and part not in node and part + "_" in node:
+            part += "_"             # proto-plus renames fields that clash with Python names: type → type_
         if not isinstance(node, dict) or part not in node:
             return default
         node = node[part]

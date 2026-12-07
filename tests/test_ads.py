@@ -38,10 +38,10 @@ class FakeAds:
             return [self.campaign]
         if frm == "campaign_criterion":
             return [{"campaign": {"id": "11"}, "campaign_criterion": {
-                "type": "PROXIMITY", "proximity": {"radius": 5, "radius_units": "MILES",
+                "type_": "PROXIMITY", "proximity": {"radius": 5, "radius_units": "MILES",
                                                    "address": {"postal_code": "BR6 0JA"}}}},
                     {"campaign": {"id": "11"}, "campaign_criterion": {
-                        "type": "AD_SCHEDULE", "ad_schedule": {"day_of_week": "MONDAY", "start_hour": 6, "end_hour": 22}}}]
+                        "type_": "AD_SCHEDULE", "ad_schedule": {"day_of_week": "MONDAY", "start_hour": 6, "end_hour": 22}}}]
         if frm == "customer" and "conversion_action_name" in gaql:
             return [{"segments": {"conversion_action_name": "Trial booked"}, "metrics": {"conversions": 2, "all_conversions": 3}}]
         if frm == "customer":
@@ -66,7 +66,7 @@ class FakeAds:
             return [{"search_term_view": {"search_term": "bjj gi shop"}, "campaign": {"id": "11", "name": "Adults BJJ"},
                      "metrics": {"cost_micros": "3200000", "clicks": "2"}}]
         if frm == "conversion_action":
-            return [{"conversion_action": {"id": "9", "name": "Trial booked", "status": "ENABLED", "type": "WEBPAGE",
+            return [{"conversion_action": {"id": "9", "name": "Trial booked", "status": "ENABLED", "type_": "WEBPAGE",
                                            "category": "BOOK_APPOINTMENT", "counting_type": "ONE_PER_CLICK",
                                            "primary_for_goal": True}}]
         return []
