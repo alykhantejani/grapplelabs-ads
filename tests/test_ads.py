@@ -257,3 +257,52 @@ def test_new_kinds_build_valid_requests(monkeypatch):
                                                      "biddable": False}, {})
     assert mo.campaign_conversion_goal_operation.update.resource_name == \
         "customers/1234567890/campaignConversionGoals/11~PAGE_VIEW~WEBSITE"
+
+
+HEADLINES = ["Free BJJ Trial in Orpington", "{KeyWord:BJJ Classes Orpington}", "Beginners Welcome"]
+DESCRIPTIONS = ["Your first BJJ class is free. Beginner-friendly classes in Orpington town centre.",
+                "Coached by black and brown belts. Structured classes that go at your pace."]
+
+
+def test_copy_checks():
+    ok = changes.check("set_ad_text", {"ad_id": "44", "headlines": HEADLINES, "descriptions": DESCRIPTIONS}, CFG)
+    assert ok["headlines"][1] == "{KeyWord:BJJ Classes Orpington}"         # counted as its 21-character fallback
+    with pytest.raises(changes.ChangeError):
+        changes.check("set_ad_text", {"ad_id": "44", "headlines": HEADLINES + ["x" * 31], "descriptions": DESCRIPTIONS}, CFG)
+    with pytest.raises(changes.ChangeError):
+        changes.check("set_ad_text", {"ad_id": "44", "headlines": HEADLINES[:2], "descriptions": DESCRIPTIONS}, CFG)
+    with pytest.raises(changes.ChangeError):
+        changes.check("set_ad_text", {"ad_id": "44", "headlines": HEADLINES + ["<script>"], "descriptions": DESCRIPTIONS}, CFG)
+    assert changes.check("add_callout", {"campaign_id": "11", "text": "Kids Classes Ages 7–11"}, CFG)["text"]
+    with pytest.raises(changes.ChangeError):
+        changes.check("add_callout", {"campaign_id": "11", "text": "A callout that is far too long"}, CFG)
+    assert changes.check("add_snippet", {"campaign_id": "11", "header": "courses",
+                                         "values": ["Kids BJJ (7–11)", "Adult No-Gi", "Beginners"]}, CFG)["header"] == "Courses"
+    with pytest.raises(changes.ChangeError):
+        changes.check("add_snippet", {"campaign_id": "11", "header": "Whatever", "values": ["a", "b", "c"]}, CFG)
+    with pytest.raises(changes.ChangeError):
+        changes.check("add_sitelink", {"campaign_id": "11", "link_text": "Contact", "url": "https://evil.example/",
+                                       "line1": "a", "line2": "b"}, CFG)
+
+
+def test_copy_kinds_build_valid_requests(monkeypatch):
+    from google.ads.googleads.client import GoogleAdsClient
+    from google.auth.credentials import AnonymousCredentials
+
+    c = GoogleAdsClient(credentials=AnonymousCredentials(), developer_token="x", use_proto_plus=True)
+    monkeypatch.setattr(ads, "client", lambda: c)
+    monkeypatch.setattr(ads, "customer_id", lambda: "1234567890")
+    [mo] = changes._operations("set_ad_text", {"ad_id": "44", "headlines": HEADLINES, "descriptions": DESCRIPTIONS}, {})
+    assert [h.text for h in mo.ad_operation.update.responsive_search_ad.headlines] == HEADLINES
+    [mo] = changes._operations("stop_auto_text", {"campaign_id": "11"}, {})
+    assert len(mo.campaign_operation.update.asset_automation_settings) == 2
+    for kind, params, field in [
+            ("add_callout", {"campaign_id": "11", "text": "Black Belt Coach"}, "callout_asset"),
+            ("add_snippet", {"campaign_id": "11", "header": "Courses", "values": ["a", "b", "c"]}, "structured_snippet_asset"),
+            ("add_sitelink", {"campaign_id": "11", "link_text": "Contact Us", "url": "https://grapplelabs.co.uk/contact",
+                              "line1": "a", "line2": "b"}, "sitelink_asset")]:
+        asset_op, link_op = changes._operations(kind, params, {})
+        assert asset_op.asset_operation.create._pb.WhichOneof("asset_data") == field
+        assert link_op.campaign_asset_operation.create.asset == asset_op.asset_operation.create.resource_name
+    [mo] = changes._operations("remove_campaign_asset", {"campaign_id": "11", "asset_id": "9", "field_type": "CALLOUT"}, {})
+    assert mo.campaign_asset_operation.remove == "customers/1234567890/campaignAssets/11~9~CALLOUT"

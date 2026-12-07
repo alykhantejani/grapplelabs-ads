@@ -28,6 +28,8 @@ A Telegram bot for the Grapple Labs Google Ads account. It reports what's runnin
   - an ad's landing page, only on the sites in `limits.ad_url_hosts`;
   - bidding: Maximise clicks (with a max CPC under the cap) or Maximise conversions;
   - which conversion goals a campaign bids for, and creating a "booked trial" conversion action.
+  - an ad's headlines and descriptions (Google's length limits checked), and switching off Google's own text;
+  - adding callouts, structured snippets and sitelinks (links only to `limits.ad_url_hosts`), and removing them.
   Claude's suggestions are turned into one of these or dropped. Shared budgets are refused.
 - **Stale proposals:** when a change is proposed, the bot records what the account looks like then. On approval it reads the account again, and refuses if someone changed it in the meantime.
 - **Applying:** each change is sent with `validate_only` first, then for real. It's logged to `data/changes.log`. Budget, CPC, pause/enable, area, landing page, bidding and goal changes get an ↩️ Undo button, which also needs approval.

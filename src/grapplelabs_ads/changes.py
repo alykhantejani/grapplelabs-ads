@@ -44,7 +44,22 @@ KINDS = {
     "set_campaign_goal": (("campaign_id", "category", "origin", "biddable"),
                           "choose whether a conversion goal (category + origin) is one the campaign bids for"),
     "add_booking_conversion": (("name",), "create a website conversion action for booked trials"),
+    "set_ad_text": (("ad_id", "headlines", "descriptions"),
+                    "replace a responsive search ad's headlines (3-15, up to 30 characters) and descriptions "
+                    "(2-4, up to 90 characters)"),
+    "stop_auto_text": (("campaign_id",), "stop Google writing its own headlines and descriptions for a campaign"),
+    "add_callout": (("campaign_id", "text"), "add a callout (up to 25 characters) to a campaign"),
+    "add_snippet": (("campaign_id", "header", "values"),
+                    "add a structured snippet (header from Google's list, 3-10 values up to 25 characters)"),
+    "add_sitelink": (("campaign_id", "link_text", "url", "line1", "line2"),
+                     "add a sitelink (text up to 25 characters, two lines up to 35) to a campaign"),
+    "remove_campaign_asset": (("campaign_id", "asset_id", "field_type"),
+                              "remove a callout, structured snippet or sitelink from a campaign"),
 }
+ASSET_FIELDS = ("CALLOUT", "STRUCTURED_SNIPPET", "SITELINK")
+SNIPPET_HEADERS = ("Amenities", "Brands", "Courses", "Degree programs", "Destinations", "Featured hotels",
+                   "Insurance coverage", "Models", "Neighborhoods", "Service catalog", "Shows", "Styles", "Types")
+AD_TEXT = r"[\w\s'&+.,!?£%:()/–—-]+"
 MODES = ("PRESENCE", "PRESENCE_OR_INTEREST")
 GOAL_CATEGORIES = ("BOOK_APPOINTMENT", "PAGE_VIEW", "GET_DIRECTIONS", "ENGAGEMENT", "SUBMIT_LEAD_FORM", "CONTACT",
                    "SIGNUP", "PHONE_CALL_LEAD", "REQUEST_QUOTE", "QUALIFIED_LEAD", "CONVERTED_LEAD")
@@ -142,7 +157,7 @@ def check(kind: str, params: dict, cfg: Config) -> dict:
         if k.endswith("_id"):
             out[k] = _id(v, k)
         elif k == "text":
-            out[k] = _text(v)
+            out[k] = v if kind == "add_callout" else _text(v)
         elif k == "match":
             m = str(v).upper()
             if m not in MATCH:
@@ -166,6 +181,49 @@ def check(kind: str, params: dict, cfg: Config) -> dict:
             out[k] = _url(v, cfg)
         elif k == "name":
             out[k] = _name(v)
+        elif k == "headlines":
+            out[k] = _lines(v, 3, 15, 30, "headline")
+        elif k == "descriptions":
+            out[k] = _lines(v, 2, 4, 90, "description")
+        elif k == "values":
+            out[k] = _lines(v, 3, 10, 25, "snippet value")
+        elif k == "header":
+            h = next((x for x in SNIPPET_HEADERS if x.lower() == str(v).strip().lower()), None)
+            if not h:
+                raise ChangeError(f"snippet header must be one of {', '.join(SNIPPET_HEADERS)}")
+            out[k] = h
+        elif k == "field_type":
+            out[k] = _choice(v, ASSET_FIELDS, "field type")
+    if kind == "add_callout":
+        out["text"] = _copy(params["text"], 25, "callout")
+    if kind == "add_sitelink":
+        out["link_text"] = _copy(params["link_text"], 25, "sitelink text")
+        out["line1"] = _copy(params["line1"], 35, "sitelink line")
+        out["line2"] = _copy(params["line2"], 35, "sitelink line")
+    return out
+
+
+def _shown(text: str) -> str:
+    """What a line shows when keyword insertion falls back: {KeyWord:default} → default."""
+    return re.sub(r"\{keyword:([^}]*)\}", r"\1", text, flags=re.I)
+
+
+def _copy(v, limit: int, name: str) -> str:
+    t = " ".join(str(v or "").split())
+    shown = _shown(t)
+    if not t or len(shown) > limit or not re.fullmatch(AD_TEXT, shown) or (t != shown and t.count("{") > 1):
+        raise ChangeError(f"{name} {t!r} isn't allowed (up to {limit} characters, letters, numbers and punctuation)")
+    return t
+
+
+def _lines(v, low: int, high: int, limit: int, name: str) -> list[str]:
+    if not isinstance(v, (list, tuple)):
+        raise ChangeError(f"{name}s must be a list")
+    out = [_copy(x, limit, name) for x in v]
+    if not low <= len(out) <= high:
+        raise ChangeError(f"need {low}-{high} {name}s, got {len(out)}")
+    if len({x.lower() for x in out}) != len(out):
+        raise ChangeError(f"{name}s must all be different")
     return out
 
 
@@ -263,7 +321,47 @@ def _conversions_now() -> dict:
     return {"names": sorted(get(r, "conversion_action.name", "") for r in rows)}
 
 
+def _ad_text_now(ad_id: str) -> dict:
+    rows = ads.query("SELECT ad_group_ad.ad.responsive_search_ad.headlines, "
+                     "ad_group_ad.ad.responsive_search_ad.descriptions, ad_group.name, campaign.name "
+                     f"FROM ad_group_ad WHERE ad_group_ad.ad.id = {ad_id}", who="change-check")
+    if not rows:
+        raise ChangeError(f"ad {ad_id} not found")
+    r = rows[0]
+    rsa = get(r, "ad_group_ad.ad.responsive_search_ad", {}) or {}
+    return {"headlines": [h.get("text", "") for h in rsa.get("headlines", [])],
+            "descriptions": [d.get("text", "") for d in rsa.get("descriptions", [])],
+            "pinned": any(h.get("pinned_field") for h in rsa.get("headlines", []) + rsa.get("descriptions", [])),
+            "ad_group": get(r, "ad_group.name", ""), "campaign": get(r, "campaign.name", "")}
+
+
+def _assets_now(campaign_id: str) -> dict:
+    camp = _campaign_now(campaign_id)
+    rows = ads.query("SELECT campaign.id, asset.id, campaign_asset.field_type, campaign_asset.status, "
+                     "asset.callout_asset.callout_text, asset.sitelink_asset.link_text, "
+                     "asset.structured_snippet_asset.header, asset.structured_snippet_asset.values "
+                     f"FROM campaign_asset WHERE campaign.id = {campaign_id} AND campaign_asset.status != 'REMOVED' "
+                     "AND campaign_asset.field_type IN ('CALLOUT', 'SITELINK', 'STRUCTURED_SNIPPET')",
+                     who="change-check")
+    linked = {}
+    for r in rows:
+        text = (get(r, "asset.callout_asset.callout_text") or get(r, "asset.sitelink_asset.link_text")
+                or ((get(r, "asset.structured_snippet_asset.header") or "") + ": "
+                    + ", ".join(get(r, "asset.structured_snippet_asset.values", []) or [])))
+        linked[f"{get(r, 'asset.id')}~{get(r, 'campaign_asset.field_type')}"] = text
+    auto = ads.query("SELECT campaign.id, campaign.asset_automation_settings FROM campaign "
+                     f"WHERE campaign.id = {campaign_id}", who="change-check")
+    settings = get(auto[0], "campaign.asset_automation_settings", []) if auto else []
+    return {**camp, "linked": linked,
+            "auto_text": sorted(f"{x.get('asset_automation_type')}={x.get('asset_automation_status')}"
+                                for x in settings or [] if "TEXT" in str(x.get("asset_automation_type")))}
+
+
 def snapshot(kind: str, p: dict) -> dict:
+    if kind == "set_ad_text":
+        return _ad_text_now(p["ad_id"])
+    if kind in ("stop_auto_text", "add_callout", "add_snippet", "add_sitelink", "remove_campaign_asset"):
+        return _assets_now(p["campaign_id"])
     if kind == "set_campaign_goal":
         return _goal_now(p["campaign_id"], p["category"], p["origin"])
     if kind == "add_booking_conversion":
@@ -282,7 +380,8 @@ WATCH = {"set_budget": ("budget", "budget_id"), "set_cpc_cap": ("cpc_cap", "bidd
          "pause_campaign": ("status",), "enable_campaign": ("status",),
          "pause_keyword": ("status", "text"), "enable_keyword": ("status", "text"),
          "set_location_mode": ("geo_type",), "set_ad_url": ("url",), "use_max_clicks": ("bidding",),
-         "use_max_conversions": ("bidding",), "set_campaign_goal": ("biddable",), "add_booking_conversion": ("names",)}
+         "use_max_conversions": ("bidding",), "set_campaign_goal": ("biddable",), "add_booking_conversion": ("names",),
+         "set_ad_text": ("headlines", "descriptions"), "stop_auto_text": ("auto_text",)}
 
 NICE_MODE = {"PRESENCE": "people in the area", "PRESENCE_OR_INTEREST": "people in, or interested in, the area"}
 NICE_BIDDING = {"TARGET_SPEND": "Maximise clicks", "MAXIMIZE_CLICKS": "Maximise clicks",
@@ -319,6 +418,21 @@ def describe(kind: str, p: dict, before: dict) -> str:
         return (f"{camp}: {'bid for' if p['biddable'] else 'stop bidding for'} the “{goal}” goal")
     if kind == "add_booking_conversion":
         return f"Create conversion action “{p['name']}” (website, book appointment, one per click, primary)"
+    if kind == "set_ad_text":
+        return (f"Rewrite the ad in {camp} › {before.get('ad_group', '')}:\n"
+                + "Headlines:\n" + "\n".join(f"  {n}. {h}" for n, h in enumerate(p["headlines"], 1))
+                + "\nDescriptions:\n" + "\n".join(f"  {n}. {d}" for n, d in enumerate(p["descriptions"], 1)))
+    if kind == "stop_auto_text":
+        return f"{camp}: stop Google writing its own headlines and descriptions"
+    if kind == "add_callout":
+        return f"{camp}: add callout “{p['text']}”"
+    if kind == "add_snippet":
+        return f"{camp}: add snippet {p['header']}: {', '.join(p['values'])}"
+    if kind == "add_sitelink":
+        return f"{camp}: add sitelink “{p['link_text']}” → {p['url']} ({p['line1']} / {p['line2']})"
+    if kind == "remove_campaign_asset":
+        what = before.get("linked", {}).get(f"{p['asset_id']}~{p['field_type']}", p["asset_id"])
+        return f"{camp}: remove {p['field_type'].replace('_', ' ').lower()} “{what}”"
     return f"{'Pause' if kind == 'pause_campaign' else 'Re-enable'} campaign {camp}"
 
 
@@ -352,6 +466,17 @@ def propose(cfg: Config, kind: str, params: dict, reason: str = "", source: str 
         raise ChangeError("that goal is already set that way")
     if kind == "add_booking_conversion" and p["name"] in before.get("names", []):
         raise ChangeError(f"a conversion action called “{p['name']}” already exists")
+    if kind == "set_ad_text" and before.get("pinned"):
+        raise ChangeError("that ad has pinned lines: change it in the Google Ads app")
+    if kind == "stop_auto_text" and before.get("auto_text") and all(x.endswith("OPTED_OUT") for x in before["auto_text"]):
+        raise ChangeError(f"{before['name']} already has Google's own text switched off")
+    texts = {t.lower() for t in before.get("linked", {}).values()}
+    if kind == "add_callout" and p["text"].lower() in texts:
+        raise ChangeError(f"callout “{p['text']}” is already there")
+    if kind == "add_sitelink" and p["link_text"].lower() in texts:
+        raise ChangeError(f"sitelink “{p['link_text']}” is already there")
+    if kind == "remove_campaign_asset" and f"{p['asset_id']}~{p['field_type']}" not in before.get("linked", {}):
+        raise ChangeError("that asset isn't on the campaign")
     prop = Proposal(id=secrets.token_hex(4), kind=kind, params=p, reason=str(reason)[:400], source=source,
                     created=datetime.now().isoformat(timespec="seconds"), before=before,
                     label=describe(kind, p, before))
@@ -467,6 +592,63 @@ def _operations(kind: str, p: dict, before: dict) -> list:
         ca.value_settings.default_value = 0
         ca.value_settings.always_use_default_value = True
         c.copy_from(mo.conversion_action_operation, op)
+    elif kind == "set_ad_text":
+        op = c.get_type("AdOperation")
+        ad = op.update
+        ad.resource_name = c.get_service("AdService").ad_path(cid, p["ad_id"])
+        for h in p["headlines"]:
+            a = c.get_type("AdTextAsset")
+            a.text = h
+            ad.responsive_search_ad.headlines.append(a)
+        for d in p["descriptions"]:
+            a = c.get_type("AdTextAsset")
+            a.text = d
+            ad.responsive_search_ad.descriptions.append(a)
+        op.update_mask.paths.extend(["responsive_search_ad.headlines", "responsive_search_ad.descriptions"])
+        c.copy_from(mo.ad_operation, op)
+    elif kind == "stop_auto_text":
+        op = c.get_type("CampaignOperation")
+        camp = op.update
+        camp.resource_name = c.get_service("CampaignService").campaign_path(cid, p["campaign_id"])
+        for t in ("TEXT_ASSET_AUTOMATION", "FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION"):
+            s = c.get_type("Campaign").AssetAutomationSetting()
+            s.asset_automation_type = getattr(c.enums.AssetAutomationTypeEnum, t)
+            s.asset_automation_status = c.enums.AssetAutomationStatusEnum.OPTED_OUT
+            camp.asset_automation_settings.append(s)
+        op.update_mask.paths.append("asset_automation_settings")
+        c.copy_from(mo.campaign_operation, op)
+    elif kind in ("add_callout", "add_snippet", "add_sitelink"):
+        # Create the asset with a temporary id and link it to the campaign in the same request.
+        temp = c.get_service("AssetService").asset_path(cid, "-1")
+        aop = c.get_type("AssetOperation")
+        asset = aop.create
+        asset.resource_name = temp
+        if kind == "add_callout":
+            asset.callout_asset.callout_text = p["text"]
+            field = c.enums.AssetFieldTypeEnum.CALLOUT
+        elif kind == "add_snippet":
+            asset.structured_snippet_asset.header = p["header"]
+            asset.structured_snippet_asset.values.extend(p["values"])
+            field = c.enums.AssetFieldTypeEnum.STRUCTURED_SNIPPET
+        else:
+            asset.sitelink_asset.link_text = p["link_text"]
+            asset.sitelink_asset.description1 = p["line1"]
+            asset.sitelink_asset.description2 = p["line2"]
+            asset.final_urls.append(p["url"])
+            field = c.enums.AssetFieldTypeEnum.SITELINK
+        c.copy_from(mo.asset_operation, aop)
+        link = c.get_type("MutateOperation")
+        cop = c.get_type("CampaignAssetOperation")
+        cop.create.asset = temp
+        cop.create.campaign = c.get_service("CampaignService").campaign_path(cid, p["campaign_id"])
+        cop.create.field_type = field
+        c.copy_from(link.campaign_asset_operation, cop)
+        return [mo, link]
+    elif kind == "remove_campaign_asset":
+        cop = c.get_type("CampaignAssetOperation")
+        cop.remove = c.get_service("CampaignAssetService").campaign_asset_path(
+            cid, p["campaign_id"], p["asset_id"], p["field_type"])
+        c.copy_from(mo.campaign_asset_operation, cop)
     else:
         raise ChangeError(f"unknown change {kind!r}")
     return [mo]
@@ -531,6 +713,8 @@ def undo_of(p: Proposal) -> tuple[str, dict] | None:
         return "use_max_clicks", {"campaign_id": p.params["campaign_id"], "max_cpc_gbp": b["cpc_cap"]}
     if p.kind == "set_campaign_goal":
         return "set_campaign_goal", {**p.params, "biddable": not p.params["biddable"]}
+    if p.kind == "set_ad_text" and len(b.get("headlines", [])) >= 3 and len(b.get("descriptions", [])) >= 2:
+        return "set_ad_text", {"ad_id": p.params["ad_id"], "headlines": b["headlines"], "descriptions": b["descriptions"]}
     return None
 
 
