@@ -160,7 +160,9 @@ class AdsBot:
         if not waiting:
             await update.message.reply_text("Nothing waiting for approval.")
             return
-        for p in waiting:
+        for n, p in enumerate(sorted(waiting, key=lambda p: p.created)):
+            if n:
+                await asyncio.sleep(1.1)      # stay under Telegram's ~1 message/second per chat
             await self._post_proposal(ctx.bot, update.effective_chat.id, p)
 
     async def cmd_leads(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
