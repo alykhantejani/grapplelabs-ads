@@ -1,4 +1,6 @@
-"""Telegram bot for Google Ads: reports on request and every Monday, changes only on approval.
+"""Telegram bot for Google Ads and Meta ads: reports on request and every Monday.
+
+Google Ads changes happen only on approval; Meta is read-only.
 
 Only chats in TELEGRAM_ALLOWED_CHAT_IDS get answers. A proposed change is posted with
 ✅ Approve / ✖️ Reject; only Telegram users in TELEGRAM_APPROVER_IDS can approve, and the change
@@ -14,7 +16,7 @@ from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Upd
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 from zoneinfo import ZoneInfo
 
-from . import ads, changes, leads, reports
+from . import ads, changes, leads, meta, reports
 from .config import Config
 from .fmt import b, esc, i
 
@@ -52,10 +54,13 @@ class AdsBot:
         app.add_handler(CommandHandler("negative", self.cmd_negative))
         app.add_handler(CommandHandler("changes", self.cmd_changes))
         app.add_handler(CommandHandler("leads", self.cmd_leads))
+        app.add_handler(CommandHandler("meta", self.cmd_meta))
+        app.add_handler(CommandHandler("metaweek", self.cmd_metaweek))
+        app.add_handler(CommandHandler("metaask", self.cmd_metaask))
         app.add_handler(MessageHandler(filters.Document.FileExtension("csv"), self.on_csv))
         app.add_handler(CallbackQueryHandler(self.on_button, pattern=r"^ch:"))
         hh, mm = map(int, str(cfg.get("weekly.time", "08:00")).split(":"))
-        day = int(cfg.get("weekly.weekday", 0))          # 0 = Monday
+        day = (int(cfg.get("weekly.weekday", 0)) + 1) % 7   # ours: 0 = Monday; the library's: 0 = Sunday
         app.job_queue.run_daily(self.weekly_job, time(hh, mm, tzinfo=self.tz), days=(day,), name="weekly")
 
     @staticmethod
@@ -68,6 +73,9 @@ class AdsBot:
             BotCommand("ask", "/ask a question about the ads (Claude reads the account)"),
             BotCommand("negative", "/negative words: propose a negative keyword"),
             BotCommand("changes", "Changes waiting for approval"),
+            BotCommand("meta", "Facebook and Instagram ads: what's running and spent"),
+            BotCommand("metaweek", "Facebook and Instagram: the last 7 days, with suggestions"),
+            BotCommand("metaask", "/metaask a question about the Facebook and Instagram ads"),
             BotCommand("leads", "Send a Gymdesk leads CSV"),
         ])
 
@@ -90,11 +98,11 @@ class AdsBot:
         for c in chunks(text):
             await bot.send_message(chat_id, c, parse_mode="HTML", disable_web_page_preview=True)
 
-    async def _run(self, update: Update, fn, *args, wait: str = "") -> None:
+    async def _run(self, update: Update, fn, *args, wait: str = "", ready=ads.configured) -> None:
         """Run a report off the event loop and post it (and any proposals it made)."""
         if not self._allowed(update):
             return
-        if why := ads.configured():
+        if why := ready():
             await update.message.reply_text(why)
             return
         if wait:
@@ -130,6 +138,21 @@ class AdsBot:
                 await update.message.reply_text("Ask a question after /ask, e.g. /ask which keywords cost most per trial?")
             return
         await self._run(update, reports.answer, self.cfg, q, self._today(), wait="Looking into it…")
+
+    async def cmd_meta(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._run(update, meta.status_report, self.cfg, self._today(), ready=meta.configured)
+
+    async def cmd_metaweek(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._run(update, meta.weekly_review, self.cfg, self._today(), wait="Putting the week together…",
+                        ready=meta.configured)
+
+    async def cmd_metaask(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        q = " ".join(ctx.args).strip()
+        if not q:
+            if self._allowed(update):
+                await update.message.reply_text("Ask a question after /metaask, e.g. /metaask which ad is doing best?")
+            return
+        await self._run(update, meta.answer, self.cfg, q, self._today(), wait="Looking into it…", ready=meta.configured)
 
     async def cmd_negative(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         """/negative words [exact|phrase|broad]: propose it for every enabled campaign."""
@@ -234,6 +257,22 @@ class AdsBot:
 
     # ---- scheduled ----------------------------------------------------------------------
     async def weekly_job(self, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        """Google first, then Meta. One failing doesn't stop the other."""
+        await self._google_week(ctx)
+        await self._meta_week(ctx)
+
+    async def _meta_week(self, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        if meta.configured():
+            return
+        try:
+            text = await asyncio.to_thread(meta.weekly_review, self.cfg, self._today())
+        except Exception as e:
+            log.exception("Meta weekly review failed")
+            text = f"⚠️ Weekly Facebook and Instagram review failed: {esc(e)}"
+        for chat in self.cfg.allowed_chat_ids:
+            await self._send(ctx.bot, chat, text)
+
+    async def _google_week(self, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         if ads.configured():
             return
         try:

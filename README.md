@@ -1,6 +1,6 @@
 # grapplelabs-ads
 
-A Telegram bot for the Grapple Labs Google Ads account. It reports what's running, sends a weekly review every Monday at 08:00, and answers questions. **It changes the account only when an approver taps ✅ Approve.**
+A Telegram bot for the Grapple Labs Google Ads and Meta (Facebook and Instagram) ads. It reports what's running, sends a weekly review of each every Monday at 08:00, and answers questions. **It changes Google Ads only when an approver taps ✅ Approve, and it only reads Meta.**
 
 ## Commands
 
@@ -13,6 +13,9 @@ A Telegram bot for the Grapple Labs Google Ads account. It reports what's runnin
 | `/ask question` | Claude reads the account (read-only GAQL that the bot checks and runs) and answers; it may suggest changes |
 | `/negative words [exact\|phrase\|broad]` | Propose a negative keyword for every running campaign |
 | `/changes` | Changes waiting for approval |
+| `/meta` | Facebook and Instagram: what's running, money spent and left, any problems |
+| `/metaweek` | The last 7 days there: spend, clicks, trial bookings, each ad, and up to 3 suggestions |
+| `/metaask question` | Claude answers from the last 30 days of Meta data |
 | `/leads` + a CSV | A Gymdesk leads export. It's kept on the Pi; reports use counts only |
 | `/whoami` | The chat id and your user id, for `.env` |
 
@@ -34,6 +37,10 @@ A Telegram bot for the Grapple Labs Google Ads account. It reports what's runnin
 - **Stale proposals:** when a change is proposed, the bot records what the account looks like then. On approval it reads the account again, and refuses if someone changed it in the meantime.
 - **Applying:** each change is sent with `validate_only` first, then for real. It's logged to `data/changes.log`. Budget, CPC, pause/enable, area, landing page, bidding and goal changes get an ↩️ Undo button, which also needs approval.
 - **Claude:** runs in `claude-sandbox` (from grapplelabs-ops): no tools, and it can only reach api.anthropic.com. It never holds Google credentials. Search terms and ad text are given to it as untrusted data.
+
+## Meta ads
+
+`meta.py` only sends GET requests, so it can't change the account. It needs `META_ADS_TOKEN` in `.env`. Meta counts bookings only from people who accept cookies. For the real number, send a fresh Gymdesk leads CSV: bookings from Meta ads have "Meta booking form" as their form.
 
 ## Setting up Google Ads access (once)
 

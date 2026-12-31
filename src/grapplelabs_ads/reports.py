@@ -225,15 +225,15 @@ def _f(x) -> float | None:
         return None
 
 
-def _last_test() -> str:
+def _last_test(name: str = "tests.json") -> str:
     try:
-        return json.loads((DATA / "tests.json").read_text())[-1]["test"]
+        return json.loads((DATA / name).read_text())[-1]["test"]
     except (FileNotFoundError, ValueError, IndexError, KeyError):
         return ""
 
 
-def _save_test(text: str, today: date) -> None:
-    f = DATA / "tests.json"
+def _save_test(text: str, today: date, name: str = "tests.json") -> None:
+    f = DATA / name
     try:
         hist = json.loads(f.read_text())
     except (FileNotFoundError, ValueError):

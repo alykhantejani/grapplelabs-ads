@@ -6,6 +6,9 @@ weekly:
   weekday: 0            # 0 = Monday
   time: "08:00"         # the weekly review, sent to every allowed chat
 
+meta:
+  ad_account: "2613554802399958"   # Grapple Labs Ltd
+
 # Hard limits on what can be proposed (and so approved). Raise them here if you need to.
 limits:
   max_daily_budget_gbp: 15

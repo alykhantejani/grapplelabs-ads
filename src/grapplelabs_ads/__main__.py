@@ -1,4 +1,4 @@
-"""grapplelabs-ads [bot | check | status | week | auth]"""
+"""grapplelabs-ads [bot | check | status | week | meta | metaweek | auth]"""
 from __future__ import annotations
 
 import argparse
@@ -45,6 +45,8 @@ def main() -> None:
     sub.add_parser("check", help="check the Google Ads credentials and the Claude sandbox")
     sub.add_parser("status", help="print what's running in the account")
     sub.add_parser("week", help="print the weekly review (proposals are saved, not applied)")
+    sub.add_parser("meta", help="print what's running on Facebook and Instagram")
+    sub.add_parser("metaweek", help="print the Facebook and Instagram weekly review")
     a = sub.add_parser("auth", help="sign in to Google and save the refresh token to .env")
     a.add_argument("--env", default=".env", help="the .env file to update (default ./.env)")
     args = p.parse_args()
@@ -64,7 +66,7 @@ def main() -> None:
 
         AdsBot(cfg).run()
     elif args.cmd == "check":
-        from . import account, ads, claude
+        from . import account, ads, claude, meta
 
         print(ads.configured() or "Google Ads credentials: set")
         if not ads.configured():
@@ -73,11 +75,19 @@ def main() -> None:
                 print(f"Google Ads: OK, account {c['name']} ({c['id']}), {c['currency']}")
             except Exception as e:
                 print(f"Google Ads: {e}")
+        try:
+            print(meta.configured() or f"Meta ads: OK, account {meta.get(meta._account(cfg), fields='name')['name']}")
+        except meta.MetaError as e:
+            print(e)
         print(claude.ready() or "Claude sandbox: OK")
     elif args.cmd == "status":
         from . import reports
 
         print(plain(reports.status_report(cfg, date.today())))
+    elif args.cmd in ("meta", "metaweek"):
+        from . import meta
+
+        print(plain((meta.status_report if args.cmd == "meta" else meta.weekly_review)(cfg, date.today())))
     elif args.cmd == "week":
         from . import reports
 
